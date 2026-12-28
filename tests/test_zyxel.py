@@ -116,6 +116,20 @@ class Zyxel(unittest.TestCase):
             "local_port_name": "Port 12", "port_id": "Port 25", "port_descr": "Port 25",
         }])
 
+    def test_inform_preserves_uplink_without_claiming_an_stp_root(self):
+        ports, _, _ = zyxel.decode(*telemetry())
+        ports[0]["is_uplink"] = True
+        peer = [{"chassis_id": "02:00:00:00:00:AB", "local_port_idx": 1, "port_id": "Port 26"}]
+        report = self.backend.inform({
+            "root_switch": "02:00:00:00:00:01", "stp_priority": 32768,
+            "port_table": ports, "if_table": [{}], "lldp_table": peer,
+        })
+        self.assertNotIn("root_switch", report)
+        self.assertNotIn("stp_priority", report)
+        self.assertTrue(all("stp_state_change_count" not in port for port in report["port_table"]))
+        self.assertTrue(report["port_table"][0]["is_uplink"])
+        self.assertEqual(report["lldp_table"], peer)
+
     def test_parent_octets_reverse_directions_and_keep_zyxel_packet_counts(self):
         backend = self.backend
         backend.uplink = 1

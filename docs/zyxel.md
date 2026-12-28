@@ -39,6 +39,8 @@ Substitute the assigned CT ID. The update preserves the Compose state volume, th
 
 ## Uplink and UniFi topology
 
+The configured parent is reported separately from STP. The Zyxel telemetry supplies no spanning-tree root, priority or convergence counters, so the backend omits those fields.
+
 Set `ZYXEL_UPLINK` to the Zyxel uplink port. For an SFP+ uplink on this model, set it to `12`. To place it under a known UniFi switch, also set `ZYXEL_UPLINK_PEER_MAC` to the parent's device MAC shown in UniFi and `ZYXEL_UPLINK_PEER_PORT` to the physical port on that parent. Dragoman reports this configured neighbor only while the Zyxel link is up. Update the settings when moving the cable. With the Proxmox installer, add the variables to `/opt/dragoman-zyxel/settings.env` inside the LXC and recreate the Dragoman service.
 
 UniFi's firmware prompt applies to the reported UniFi model. Use the Zyxel management UI and a Zyxel firmware image for any real firmware update. UniFi configuration changes, including port enable/disable, VLANs and PVIDs, stay read-only in this backend.

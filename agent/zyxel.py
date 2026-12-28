@@ -256,7 +256,9 @@ class ZyxelBackend(PolledBackend):
             self.octet_error = None
 
     def inform(self, body):
-        """Report switch counters rather than the container NIC's traffic."""
+        """Report measured Zyxel counters and omit STP data the switch does not expose."""
+        body.pop("root_switch", None)
+        body.pop("stp_priority", None)
         ports = body["port_table"]
         if self.octet_client is not None and self.uplink and ports:
             self._read_uplink_octets(ports)
@@ -269,6 +271,7 @@ class ZyxelBackend(PolledBackend):
                       "tx_bytes", "tx_packets", "tx_errors", "tx_dropped"):
             management.pop(field, None)
         for port in ports:
+            port.pop("stp_state_change_count", None)
             if "rx_bytes" not in port:
                 for key in ("rx_bytes-r", "tx_bytes-r", "bytes-r"):
                     port.pop(key, None)
