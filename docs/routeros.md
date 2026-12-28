@@ -1,0 +1,196 @@
+# MikroTik backend
+
+> **Showing works on physical switches. Changing is a starting point, run on a virtual MikroTik only.** A CRS326-24S+2Q+
+> (RouterOS 7.25.2) runs it with `ROUTEROS_READ_ONLY=1` on a UDM Beast (Network 10.5.67), and so do a CRS304, two CRS305
+> and a CRS309 on a UDM Pro (Network 11.1.61). Everything that changes the
+> switch ran against a CHR (RouterOS 7.25.3) and a UniFi Network 10.6.109 lab controller. Start read-only or in dry run, on
+> a switch whose loss you can afford and that you can reach another way (serial console, or WinBox by MAC address), and
+> report what you see.
+
+`DEVICE_BACKEND=routeros` puts a MikroTik switch running RouterOS 7 behind the controller, through its REST API. SwOS has
+no such API; a switch on SwOS Lite has a backend of its own (`docs/swos.md`).
+
+## Setting up the switch
+
+1. HTTPS with a certificate; without one RouterOS refuses normal TLS clients. In its terminal, with the switch's address:
+
+       /certificate/add name=rest-ca common-name=rest-ca days-valid=3650 key-usage=key-cert-sign,crl-sign
+       /certificate/sign rest-ca
+       /certificate/add name=rest common-name=192.0.2.10 days-valid=3650 key-usage=digital-signature,key-encipherment,tls-server
+       /certificate/sign rest ca=rest-ca
+       /ip/service/set www-ssl certificate=rest disabled=no tls-version=only-1.2
+
+2. A login of its own, accepted only from the agent's host:
+
+       /user/group/add name=dragoman policy=read,write,test,api,rest-api
+       /user/add name=dragoman group=dragoman address=192.0.2.5/32 password=...
+
+3. All mapped ports in one bridge, as RouterOS sets a switch up by default. The agent never adds a port to the bridge:
+   one outside it may be a way to the internet.
+
+Take a backup first: `/system/backup/save name=before-dragoman`, and copy it off the switch.
+
+## Running it
+
+    DEVICE_BACKEND=routeros
+    DEVICE_MODEL=US24PRO2
+    DEVICE_MODEL_DISPLAY=USW-Pro-24
+    DEVICE_SYSID=60215
+    ROUTEROS_HOST=192.0.2.10
+    ROUTEROS_USER=dragoman
+    ROUTEROS_PORTS=ether1-24,sfp-sfpplus1-2
+    ROUTEROS_UPLINK=25
+    ROUTEROS_APPLY=0
+
+`ROUTEROS_PW` goes in the secrets file. `ROUTEROS_PORTS` names the interfaces, UniFi port 1 first; choose a model with the
+same port layout (`docs/testing.md`). The other settings are in `docs/deploy.md`. With `ROUTEROS_APPLY=0` the agent logs
+what it would change and changes nothing. Set `1` once that is what you expect.
+
+After an adoption the controller's first config is held until it matches the switch, and with `CONTROLLER_URL` set the
+agent writes the switch's port settings into the controller so that it does (`docs/seed.md`).
+
+The port list takes a range on the last number of a name. The four lanes of a QSFP+ cage are `qsfpplus1-1-4`; one lane
+alone cannot be named, since `qsfpplus1-1` reads as a range. A name without a number is one interface, so renamed ports
+go in as they are: `ROUTEROS_PORTS=ether5,uplink,macmini,workstation,racksw` is five ports.
+
+## Read-only
+
+`ROUTEROS_READ_ONLY=1` shows the switch in the controller and never changes it: ports, traffic, clients, spanning tree and
+its place in the topology. Every request that is not a read is refused inside the agent, the controller is offered no
+switch feature, and the config it sends is ignored, so a port setting made there has no effect. VLAN filtering may be off,
+and bonds made by hand are shown as aggregations: name their ports in `ROUTEROS_PORTS`, not the bond. PoE is not shown,
+since the controller would offer to change it: `ROUTEROS_POE` is refused.
+
+After read-only, `ROUTEROS_APPLY=1` starts as after an adoption: the controller's config is held until it matches the
+switch (`docs/seed.md`), since the one it sent meanwhile may name no VLANs. `FIRST_PUSH=apply` turns that off too.
+
+Give the login a group that cannot write, so that the switch refuses a change too:
+
+    /user/group/add name=dragoman policy=read,test,api,rest-api
+
+`ROUTEROS_READ_EVERY=30` reads the switch every 30 seconds in place of before every inform, for a small switch whose CPU
+notices. Each reading is about ten requests on one HTTPS connection. With this setting there is half a second between them,
+so that the CPU is not busy without a break.
+
+## What it sets
+
+| UniFi | RouterOS |
+|---|---|
+| native VLAN | the bridge port's `pvid`; none: `frame-types=admit-only-vlan-tagged` |
+| tagged VLANs | the port in `tagged` of each VLAN's entry in `/interface/bridge/vlan`; new entries have the comment `dragoman` |
+| port name | the interface's `comment`; one that differs only by signs UniFi's name cannot have here (`"`, `;`, accents) is left |
+| port disabled | the interface's `disabled` |
+| edge port | `edge` `yes`, `no` or `auto` |
+| BPDU guard | `bpdu-guard`; a port it closed shows as blocked, and Re-enable disables and enables the bridge port |
+| loop protection | `loop-protect` on the Ethernet interface; reported and re-enabled the same way |
+| link aggregation | an LACP bond `dragoman-lag<N>`, below |
+| IGMP snooping | the bridge's `igmp-snooping`: on when any network has it, since RouterOS snoops a whole bridge |
+| Reset Stats | `/interface/reset-counters` |
+| Restart | `/system/reboot`, only with `ROUTEROS_ALLOW_REBOOT=1` and `reboot` in the login's policy |
+| bridge priority | the bridge's `priority` |
+| VLANs at all | the bridge's `vlan-filtering=yes`, set last |
+
+Setting something back to its default in the controller undoes it on the switch. A mapped port is the controller's: VLANs
+it carried by hand are removed once the first config is through. Everything else stays: ports not mapped, the bridge's
+own membership of a VLAN, and any VLAN with a VLAN interface on the bridge keeps the bridge as a member, so
+management in a VLAN goes on working.
+
+VLAN filtering that is off holds the first push, because turning it on can cut off VLANs nobody told the bridge about.
+Turn it on yourself with the VLAN table filled in, or set `FIRST_PUSH=apply` and let the agent do it.
+
+Not translated, and logged where the controller asks for it: forced speed, mirroring, spanning tree off on
+one port (RouterOS has no such setting), spanning tree off altogether (left as it is). Not claimed, so the controller
+does not offer them: isolation, storm control, DHCP snooping, egress limits, 802.1X, routing, ACLs, and PoE unless you
+turn it on (below).
+
+`DEVICE_FEATURES_OFF=igmp-snooping` leaves the bridge's own IGMP snooping setting alone. Changing it restarts the bridge's
+spanning tree, so ports stop for a few seconds.
+
+## Link aggregation
+
+UniFi's aggregation becomes a bond in LACP mode. Its ports leave the bridge and the bond joins it, with the VLANs and
+spanning-tree settings UniFi keeps on the lowest port. Set up the other end too: until it speaks LACP, only one link
+of the bond carries traffic. The controller shows which links are bundled. Dissolving it puts the ports back.
+
+A bond made by hand is never changed, and shown as an aggregation only with `ROUTEROS_READ_ONLY=1`. To manage one, put its name in `ROUTEROS_PORTS` in place of its ports.
+
+## PoE
+
+> **Written from MikroTik's manual and not tested**, not even on a virtual switch: a CHR has no PoE. We have no report from a real one yet. Off by default.
+
+`ROUTEROS_POE=<watts>`, the switch's PoE budget, turns it on: the controller then shows each port's power, and can turn
+PoE on (`auto-on`) or off and power-cycle a port, though never the one in `ROUTEROS_UPLINK`, where Off is logged and not done. Without it the agent neither
+reads nor changes PoE. Before turning it on:
+
+- **A port whose PoE you turned off by hand is turned on** once the first config is through, unless you set it to Off in
+  the controller first: PoE is not part of the hold or of seeding.
+- PoE changes are outside the rollback. If the agent or its controller is powered by a port, leave that one alone.
+- A port set to `forced-on` (passive PoE) is left out altogether: UniFi has no setting for it.
+
+## Applying
+
+RouterOS has no transaction and saves every change at once. So before the first change the agent puts an entry named
+`dragoman-rollback` in `/system/scheduler`, holding a script that restores the settings from before. The agent then makes
+the changes, reads the configuration back over a new connection and, if it is right, removes the entry. If the agent
+is cut off, the switch runs the script after `ROUTEROS_ROLLBACK` seconds (60). A change RouterOS refuses is undone at once, and so is one
+that goes so slowly that the last ten seconds would not be left to read it back: raise `ROUTEROS_ROLLBACK` then. Where
+an aggregation is involved, undoing it builds the bonds and their bridge ports again as they were.
+
+A change is right only if the whole VLAN table is as written, ports outside `ROUTEROS_PORTS` included. While the entry is
+there, after a restart of the agent too, nothing is compared or reported as applied.
+
+The rollback proves that the agent still reaches the switch, not that everything behind it still works.
+
+## Drift
+
+Once a minute the switch's configuration is compared with the controller's. A difference made by hand is logged and put
+back, at most every ten minutes.
+
+## Identity pinning
+
+The switch's certificate is pinned on the first connection, and a different one is refused before the password is sent.
+After replacing the certificate, start the agent once with `ROUTEROS_REPIN=1`.
+
+## Neighbours
+
+The controller links switches by their LLDP chassis ID, which the agent reads from `/ip/neighbor/lldp` (RouterOS 7.23 and
+later). An older RouterOS gives only the MAC the LLDP frames come from. On UniFi switches that is one above the chassis ID
+(seen on a USW Aggregation and a US-8), so there the agent reports the MAC one below when the switch has also learned it.
+
+The UniFi switches next to a MikroTik know it by the chassis ID in its own LLDP frames, not by `DEVICE_MAC`. The agent reports that MAC as well
+(`service_mac`), so the MikroTik is drawn once, with the UniFi switches behind it under it. **Keep a Ubiquiti prefix in `DEVICE_MAC`**, as
+`docs/deploy.md` advises. If you gave `DEVICE_MAC` the MikroTik's own MAC, as this guide said for versions up to 0.22.0, it goes on working; a changed
+`DEVICE_MAC` is a new device, to be adopted again.
+
+RouterOS does not say which chassis ID it sends. It is the lowest factory MAC of its Ethernet ports (`orig-mac-address`), whatever MAC the bridge has: so on
+virtual switches (CHR) with 7.19.4, 7.21.2 and 7.25.3. If a UniFi switch lists another MAC for your MikroTik as its LLDP neighbour, please report it.
+
+## Proven, and not
+
+On a CHR with seven ports, its management address on the bridge: adoption; seeding the controller from the switch; VLAN,
+name and BPDU guard changes made in the controller; a config with access ports, trunks, a blocked port and a disabled
+port, and all of it back to default; a hand-made change put back; a change refused half way, undone within 1 s; and a
+change that disabled the management port itself, undone by the switch without help. Port counters, MAC table, spanning
+tree, uptime, CPU and memory were read from it.
+
+With a second CHR on two direct links: an aggregation made in the controller, both links bundled and the partner shown;
+dissolving it; and the undo of a refused or cutting change while making and while dissolving one. IGMP snooping and loop
+protection switched on and off; Reset Stats; LLDP neighbours; and a port that BPDU guard closed, shown as blocked in the
+controller and enabled again.
+
+On a CRS326-24S+2Q+ with `ROUTEROS_READ_ONLY=1`, presented as a USW Pro Aggregation: adoption over inform; link speeds of
+SFP+ ports, counters, MAC table and temperature; a bond of two ports made by hand; the spanning tree's root and a blocked
+port; and its place in the topology, between the UniFi switches at both ends. With `ROUTEROS_READ_EVERY=30` a reading took
+its one 650 MHz core to 46% at most. The controller did not list the pending device under a model code it does not know
+(`CRS326`).
+
+Also with `ROUTEROS_READ_ONLY=1`, reported by their owner on Network 11.1.61: a CRS304-4XG (RouterOS 7.19.4) and two
+CRS305-1G-4S+ (7.21.2) presented as a USW Flex XG, and a CRS309-1G-8S+ (7.19.4) as a USW Pro Aggregation. All were adopted
+and placed under their UniFi uplink, with neighbours read the way of RouterOS before 7.23; the CRS304, with renamed ports,
+was drawn between the UniFi switches at both ends.
+
+The MikroTik's own LLDP MAC was read from a CHR and compared with its frames. With simulated switches on Network 10.6.109 and 11.1.65, a UniFi switch
+behind one was drawn under it, on the right port, where it had been under an unknown switch before. No report from a physical MikroTik yet.
+
+Not proven: any change to a physical switch, hardware offload after one (check the `H` flag in
+`/interface/bridge/port/print` after the first apply), and PoE. IGMP snooping and loop protection were set, but no multicast traffic or loop was put through them.

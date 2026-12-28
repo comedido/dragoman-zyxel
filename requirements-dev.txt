@@ -1,0 +1,6 @@
+cryptography==51.0.1
+asyncssh==2.25.0
+dpkt
+python-snappy
+passlib==1.9.6
+pip-audit==2.10.1

@@ -1,0 +1,212 @@
+dragoman includes material from the following projects.
+
+disunified (https://github.com/TechBlueprints/disunified)
+---------------------------------------------------------
+Copyright (c) 2026 Clint Goudie-Nice (TechBlueprints), MIT License (text below).
+
+Taken for the replay tests (docs/testing.md, "Replay tests"): the approach of replaying a controller's recorded
+replies through the agent's real inform loop against a fake backend (internal/informloop/replay_*_test.go),
+reimplemented in tests/replay.py; the scrubbing rules for recorded controller data (MACs, addresses and object ids
+mapped consistently into documentation ranges, secrets and names replaced, cfgversion kept) and its id patterns
+(scripts/sanitize-controller.py), reimplemented in tools/sanitize-replies.py.
+
+Taken for the inform lifecycle (docs/protocol.md, "Lifecycle"): the MAC learn-time tracker
+(internal/informloop/learntimes.go), ported to Python in agent/mactimes.py, with its file format and rules; the
+missed-Forget rule (internal/informloop/rejectedkey.go: a run of empty-body HTTP 400s on an adopted key, three over
+at least two minutes), reimplemented in agent/lifecycle.py (RejectedKey). Both checked against a Network 10.6
+controller before use.
+
+Taken for the port alerts and aggregation state (no code): the port satisfaction rule (internal/device/tables.go:
+100, less 10 for drops, less 15 for errors), reimplemented in agent/dragoman.py; the meanings of the anomalies
+bits and of error_disabled_reason (internal/device/caps.go), used in agent/cisco_portstate.py; the aggregate fields
+of a real UniFi switch's port table (lag_member, aggregate_num_ports, lacp_state, partner_system_id), used in
+agent/cisco_lagmirror.py. Each checked against a Network 10.6 controller, and the satisfaction rule against a
+USW-Pro-24-PoE, before use.
+
+Taken for 802.1X (no code): the reading of UniFi's port methods (auto opens the port to every host once one has
+authenticated, multi_host admits each host that authenticates) and the dot1x_mode / dot1x_status words a UniFi
+switch reports (force_auth, force_unauth, auto, mac_based, unknown; authorized, unauthorized, disabled), from
+docs/drivers/sonic.md (11.26.9, 11.26.11) and internal/unificfg/parse.go; used in agent/cisco_dot1x.py. The keys
+were captured again from a Network 10.6 controller, and the modes checked against UniFi's help article.
+
+Taken for the first push after adoption: the design of holding the first push after an adoption until it changes
+nothing, and of seeding the controller's port overrides from the switch's live state (internal/informloop/loop.go,
+holdInitialPush; internal/unifiapi/seed.go, seedOverrides and overrideFor), ported to Python in agent/seed.py: the
+override shapes for a port's VLANs (native network, tagged_vlan_mgmt, excluded networks) and the web UI's
+combination of fields for a disabled port. Checked against a Network 10.6 controller before use (docs/seed.md).
+
+Taken for multicast and blocked clients (no code): the shape of `blocked_sta` in every setparam and of the
+block-sta / unblock-sta commands, the static MAC drop entry per VLAN for a blocked client, and holding a client
+that is the switch's own address (docs/feature-map.md, docs/drivers/arista-eos.md 9.9); the list of per-VLAN IGMP
+keys and igmp_mroute_port, the reading of forward_unknown_multicast, and the query interval derived from the group
+membership interval (docs/drivers/sonic.md 8.10). Each checked against a Network 10.6 controller and the IOS side
+on a Catalyst 3850 before use (docs/protocol.md, docs/cisco.md).
+
+Taken for layer 3 and the switch ACL rules (no code): the system_cfg keys switch.routing_interface.*,
+switch.acl.ip.* and switch.acl.mac.* and their meanings, and the claims that make the controller send them
+(feature_caps L3_ROUTING with max_l3_intf and max_static_routes; max_custom_ip_acls and max_custom_mac_acls, which
+have no feature bit) (docs/feature-map.md, docs/drivers/sonic.md 11.7 and 11.13); the reading of a UniFi switch's
+ACL binding (every port, inbound) with an allow-all end; and the rule set for an isolated routed network (the
+switch's other routed networks denied, the transit left open). Used in agent/cisco_l3.py, agent/cisco_acl.py and
+agent/capabilities.py; every key captured again from a Network 10.6 controller before use (docs/protocol.md).
+
+openUF (https://github.com/finneu/openUF)
+-----------------------------------------
+Copyright (C) 2024 Jonas Sevcik (MIT License), Copyright (C) 2026 Yesrab Ali; GNU General Public License, version 3 or later, as
+dragoman is (LICENSE).
+
+Taken for access points (docs/accesspoint.md): the client score of openuf/satisfaction.lua, which openUF ported from UniFi's
+access point firmware, rewritten in Python without its TCP terms in agent/accesspoint.py (Experience); and from
+openuf/inform.lua (no code) field names of the access point's inform.
+
+unifi-emu (https://github.com/oddparts/unifi-emu)
+-------------------------------------------------
+Copyright (c) 2026 James Braid, MIT License (text below).
+
+Taken from its docs/PROTOCOL.md (no code): accepting a mgmt_cfg authkey only while on the default key, the
+top-level `commit_errors` key for a config that failed, the IP-literal rule for the reported inform_url, and the
+adoption-over-inform handshake; used in agent/lifecycle.py and agent/dragoman.py and checked against a Network
+10.6 controller (docs/protocol.md).
+
+Taken for the capability claims (docs/protocol.md, "Capabilities"): the bit names and values of
+catalog/capability_bits.json (fw_caps, hw_caps, sys_error_caps and the switch_caps families feature_caps,
+feature_caps2, stp_caps, storm_control_caps, vlan_caps, igmp_snoop_caps), ported to Python constants in
+agent/capabilities.py. From its docs/PROTOCOL.md (no code): the device command names port-recovery, clear-counters
+and clear-all-counters. Each checked against a Network 10.6 controller before use.
+
+Taken for the backend contract and PoE (docs/protocol.md, "One-off messages", "PoE"): the port_table poe_caps bit
+names and values from catalog/capability_bits.json (UNIFI_POE_CAP), as constants in agent/backend.py; the gating of
+per-port locate on switch_caps.etherlight_caps PORT_LOCATE from the same file; and from its docs/PROTOCOL.md (no
+code) the names of the commands a switch is never sent (set-etherlight-mode, send-crashlog, send-trace,
+send-recovery, show-lcm-tracker, hide-lcm-tracker, rps-port-recovery). PoE modes and per-port locate were checked
+against a Network 10.6 controller before use.
+
+Taken for access points (docs/accesspoint.md; no code): the field names of radio_table, radio_table_stats, vap_table and
+sta_table, and that a vap needs the id of one of the controller's WLANs; used in agent/accesspoint.py and checked against a
+Network 10.6 controller.
+
+Used as a library by the on-switch agent (switch/, docs/switch.md), and compiled into its binary dragoman-switch:
+the Go module oddparts.dev/unifi-emu v0.7.0. Its inform package runs the protocol (inform.Session: adoption, keys,
+the cfgversion held until MarkApplied, commands, the pretended upgrade; packet encoding), and catalog/capbits gives
+the capability bit values. The agent decodes the controller's answers with its own code (AES-GCM only, with size
+limits) rather than inform.Decode.
+
+homeassistant-mikrotik_swos (https://github.com/zollak/homeassistant-mikrotik_swos)
+----------------------------------------------------------------------------------
+Copyright (c) 2026 Zoltan Lakatos, MIT License (text below).
+
+mikrotik_switch_api (https://github.com/ollie-galbraith/mikrotik_switch_api)
+----------------------------------------------------------------------------
+Copyright (c) 2023 ollie-galbraith, MIT License (text below).
+
+Taken from both (no code): the names, units and codes of full SwOS's settings and counters, and that the counters are at
+stats.b or !stats.b by version; used in agent/swos_full.py. The names were checked against the pages of a CRS328-24P-4S+
+on SwOS 2.20 (docs/swos_full.md).
+
+The MIT License text, for all four:
+
+    MIT License
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
+golang/snappy (https://github.com/golang/snappy)
+------------------------------------------------
+Copyright (c) 2011 The Snappy-Go Authors. All rights reserved. BSD 3-Clause License (text below).
+
+Compiled into the on-switch agent's binary (switch/) as a dependency of unifi-emu's inform package; the agent also
+uses it to read a snappy-compressed answer from the controller.
+
+    Redistribution and use in source and binary forms, with or without
+    modification, are permitted provided that the following conditions are
+    met:
+
+       * Redistributions of source code must retain the above copyright
+    notice, this list of conditions and the following disclaimer.
+       * Redistributions in binary form must reproduce the above
+    copyright notice, this list of conditions and the following disclaimer
+    in the documentation and/or other materials provided with the
+    distribution.
+       * Neither the name of Google Inc. nor the names of its
+    contributors may be used to endorse or promote products derived from
+    this software without specific prior written permission.
+
+    THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+    "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+    LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+    A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+    OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+    SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+    LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+    DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+    THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+    (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+    OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+ntc-templates (https://github.com/networktocode/ntc-templates)
+--------------------------------------------------------------
+Copyright 2015 Jason Edelman, Network to Code, LLC. Licensed under the Apache License, Version 2.0
+(https://www.apache.org/licenses/LICENSE-2.0).
+
+The fixtures in tests/fixtures/fastiron/ are excerpts of its recorded Brocade and Ruckus FastIron command output, shortened
+and changed: made-up addresses and names, and lines put together from several recordings. agent/fastiron.py was written from
+the same recordings; none of its templates are used. The fixtures in tests/fixtures/edgeswitch/ follow the layout of its
+recorded Ubiquiti EdgeSwitch and Broadcom ICOS output, with made-up values. Those in switch/internal/iosxe/testdata/ follow its
+recorded Cisco IOS output, with made-up values. Those in tests/fixtures/sg350/ named -300 and version-24.txt are its recorded
+Cisco 300 series output, with made-up addresses and neighbours; agent/sg350.py was written with them at hand.
+
+community.network (https://github.com/ansible-collections/community.network)
+----------------------------------------------------------------------------
+Copyright Ansible project and contributors. Licensed under the GNU General Public License, version 3 or later, as dragoman is
+(LICENSE).
+
+The fixtures in tests/fixtures/edgeswitch/ follow the layout of its recorded EdgeSwitch output, and some of their lines are
+the same; ports, names, VLANs and addresses are made up. agent/edgeswitch.py was written from the same recordings; none of
+its code is used.
+
+Ruckus FastIron documentation (https://docs.ruckuswireless.com)
+----------------------------------------------------------------
+Copyright Ruckus / CommScope; published without an open licence.
+
+tests/fixtures/fastiron/poe-0830.txt and poe-0870.txt quote a few lines of the sample output of `show inline power` in the
+FastIron Administration Guide 08.0.30 ("Displaying PoE operational status") and the FastIron Command Reference 08.0.70
+("show inline power"), as the format agent/fastiron.py has to read.
+
+Cisco 550X Series CLI Reference Guide, firmware 2.1 (https://www.cisco.com)
+-------------------------------------------------------------------------
+Copyright Cisco Systems, Inc.; published without an open licence.
+
+tests/fixtures/sg350/reference-21.txt quotes a few lines of its sample output for each `show` command that agent/sg350.py has to
+read, with made-up addresses.
+
+Realtek switch driver (rtl8367c, as published in OpenWrt trees and in
+https://github.com/shiroichiheisen/Realtek-Unmanaged-Switch-Arduino-Library)
+----------------------------------------------------------------------------
+Copyright Realtek Semiconductor Corp.
+
+Taken for esp32/ (no code): the register numbers, the layout of the counters and tables and the meaning of the chip ID, rewritten in
+esp32/main/rtl8370.c and checked on one switch.
+
+RTL8XXX-Switch (https://github.com/tomazas/RTL8XXX-Switch)
+----------------------------------------------------------
+Taken for docs/esp32.md (no code): that the chip answers on the wires of its settings memory at 0xB8, the byte order there, and the format of the memory's contents.
+Its copy of another TL-SG108's memory was compared with ours and is not included.
+
+rtlplayground-research (https://github.com/andrebrait/rtlplayground-research)
+----------------------------------------------------------------------------
+Taken for esp32/carrier/ (no code): how the network port inside the RTL8370N is started and how its 8051 moves packets to and from it, as found out there on a TL-SG108PE. Checked on one TL-SG108.

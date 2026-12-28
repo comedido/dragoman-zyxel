@@ -1,0 +1,804 @@
+"""Every environment variable the agent reads, checked before it starts (docs/deploy.md, "Settings").
+
+SPEC is the one list of settings: name, default, which backend reads it, how its value is checked and what it does.
+dragoman.py calls check_or_exit() before anything else, so a wrong value stops the agent with one line per
+problem and exit code 78 (EX_CONFIG) instead of a traceback, or a flag that silently stays off. The settings table
+in docs/deploy.md is generated from SPEC (tools/env-table.py) and tests/test_settings.py fails when the table, SPEC
+and the variables the code reads disagree.
+
+Values of secret settings are never printed, not even in an error.
+"""
+
+import ipaddress
+import os
+import re
+import sys
+import urllib.parse
+from typing import Callable, NamedTuple, Optional
+
+import capabilities
+import portcfg
+
+EX_CONFIG = 78   # sysexits.h: configuration error
+# A variable with one of these prefixes that is not in SPEC is a typo or a leftover, never ignored silently.
+PREFIXES = ("DEVICE_", "CISCO_", "ROUTEROS_", "SWOS_", "TPLINK_", "HORACO_", "RTLP_", "JUNOS_", "FASTIRON_", "EDGESWITCH_", "SG350_", "SNMP_", "GS348T_", "CATALYST_", "EPC_", "ZYXEL_", "CONTROLLER_", "HEARTBEAT_")
+
+
+class Setting(NamedTuple):
+    name: str
+    default: Optional[str]      # None: no default (unset means off, or required for its backend)
+    scope: str                  # "all", "real" (all but sim), a backend's name, or "image" (its health check)
+    check: Optional[Callable]   # value -> None, or raises ValueError with the reason; None: any non-empty text
+    doc: str
+    secret: bool = False
+    required: bool = False      # required when its backend runs
+    empty_ok: bool = False      # the code reads an empty value as unset
+
+
+# --- value checks ------------------------------------------------------------------------------------------------
+
+def flag(v):
+    if v not in ("0", "1"):
+        raise ValueError("must be 0 or 1")
+
+
+def choice(*options):
+    def check(v):
+        if v not in options:
+            raise ValueError(f"must be one of {', '.join(options)}")
+    return check
+
+
+def integer(lo=None, hi=None):
+    def check(v):
+        try:
+            n = int(v)
+        except ValueError:
+            raise ValueError("must be a whole number") from None
+        if (lo is not None and n < lo) or (hi is not None and n > hi):
+            raise ValueError(f"must be {lo}-{hi}" if hi is not None else f"must be at least {lo}")
+    return check
+
+
+def mgmt_vlan(v):
+    if v != "untagged" and not (re.fullmatch("[0-9]{1,4}", v) and 1 <= int(v) <= 4094):
+        raise ValueError("must be untagged or a VLAN number, 1-4094")
+
+
+def number(lo=0):
+    def check(v):
+        try:
+            n = float(v)
+        except ValueError:
+            raise ValueError("must be a number") from None
+        if n != n or n < lo:
+            raise ValueError(f"must be a number of at least {lo}")
+    return check
+
+
+def inform_url(v):
+    try:
+        parts = urllib.parse.urlsplit(v)
+        parts.port   # raises ValueError for a bad port
+    except ValueError as exc:
+        raise ValueError(f"is not a URL ({exc})") from None
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError("must be http://<controller>:8080/inform")
+    if parts.username is not None or parts.query or parts.fragment:
+        raise ValueError("must not carry a login, query or fragment")
+
+
+def mac(v):
+    if not re.fullmatch(r"[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}", v):
+        raise ValueError("must be six hex bytes separated by colons, e.g. 74:83:c2:12:34:56")
+    if int(v[:2], 16) & 1:
+        raise ValueError("is a multicast address; a device MAC has the low bit of its first byte clear")
+
+
+def ipv4(v):
+    try:
+        ipaddress.IPv4Address(v)
+    except ValueError:
+        raise ValueError("must be an IPv4 address") from None
+
+
+def host(v):
+    if any(c.isspace() for c in v) or "/" in v:
+        raise ValueError("must be a host name or address")
+
+
+def features(v):
+    unknown = sorted(set(f for f in v.split(",") if f) - set(capabilities.FEATURES))
+    if unknown:
+        raise ValueError(f"unknown features {', '.join(unknown)} (known: {', '.join(sorted(capabilities.FEATURES))})")
+
+
+def port_list(v):
+    portcfg.expand_ports(v)
+
+
+def routeros_ports(v):
+    portcfg.expand_ports(v, bare=True)
+
+
+def port_numbers(v):
+    portcfg.port_numbers(v)
+
+
+def index_list(v):
+    if v != "auto" and not re.fullmatch(r"[0-9]{1,10}(-[0-9]{1,10})?(,[0-9]{1,10}(-[0-9]{1,10})?)*", v):
+        raise ValueError("must be auto, or interface numbers like 1-24,49-52")
+    for part in v.split(",") if v != "auto" else ():
+        lo, _, hi = part.partition("-")
+        if not int(lo) <= int(hi or lo) < int(lo) + 128:
+            raise ValueError(f"{part} is not a rising range of at most 128 interfaces")
+
+
+def icx_list(v):
+    if v != "auto":
+        import fastiron
+        fastiron.expand(v)
+
+
+def edgeswitch_list(v):
+    if v != "auto":
+        import edgeswitch
+        edgeswitch.expand(v)
+
+
+def sg350_list(v):
+    if v != "auto":
+        import sg350
+        sg350.expand(v)
+
+
+def readable_file(v):
+    if not os.path.isfile(v) or not os.access(v, os.R_OK):
+        raise ValueError("is not a readable file in the container (mount it)")
+
+
+# --- the settings ------------------------------------------------------------------------------------------------
+
+SPEC = [
+    # Where and what
+    Setting("INFORM_URL", "http://controller:8080/inform", "all", inform_url,
+            "The controller's inform URL, `http://<controller>:8080/inform`."),
+    Setting("STATE_DIR", "/state", "all", None,
+            "Where the agent keeps its key, the controller's config texts, its message log, the heartbeat and the "
+            "switch's pinned identity. Mount a volume here; it must be writable by the container's user (uid 1000)."),
+    Setting("DEVICE_BACKEND", "sim", "all", choice("sim", "cisco", "routeros", "swos", "swos_full", "tplink", "horaco", "rtlplayground", "junos", "fastiron", "edgeswitch", "sg350", "snmp", "engenius", "zyxel"),
+            "`sim` (a simulated switch with made-up traffic), `cisco` (a Catalyst, `docs/cisco.md`), `routeros` (a "
+            "MikroTik, `docs/routeros.md`), `swos` (a MikroTik on SwOS Lite, `docs/swos.md`), "
+            "`swos_full` (a MikroTik on full SwOS, `docs/swos_full.md`), "
+            "`tplink` (a TP-Link Easy Smart, `docs/tplink.md`), `horaco` (a Horaco or the same switch under another brand, "
+            "`docs/horaco.md`), `rtlplayground` (an RTL8372 or RTL8373 switch on RTLPlayground, `docs/rtlplayground.md`), "
+            "`junos` (a Juniper EX or QFX, `docs/junos.md`), `fastiron` (a Brocade or Ruckus ICX, `docs/fastiron.md`), "
+            "`edgeswitch` (a Ubiquiti EdgeSwitch, `docs/edgeswitch.md`), `sg350` (a Cisco of the 350 and 550 series, "
+            "`docs/sg350.md`), `snmp` (TP-Link Omada, Netgear "
+            "and others, read-only but for the GS348T and older Catalysts, `docs/snmp.md`), "
+            "`engenius` (`docs/engenius.md`) or `zyxel` (XGS1250-12, `docs/zyxel.md`)."),
+    Setting("DEVICE_MAC", None, "all", mac,
+            "The device's identity. Use a Ubiquiti OUI (recent Protect releases refuse other prefixes and Network "
+            "may follow) with the low three bytes derived from something stable, e.g. a hash of the switch's "
+            "serial. A new MAC is a new device: the controller adopts it again. Two agents with one MAC are one "
+            "device to the controller, so there is no default.", required=True),
+    Setting("DEVICE_MODEL", "US24PRO", "all", None,
+            "The UniFi model code it poses as (`docs/testing.md` has tested choices). It also picks the bootloader, board "
+            "revision and manufacturer reported (`docs/protocol.md`, \"Hardware identity\")."),
+    Setting("DEVICE_MODEL_DISPLAY", "USW-Pro-24-PoE", "all", None, "The model's display name."),
+    Setting("DEVICE_SYSID", "0", "all", integer(0),
+            "The catalog's `systemIdHexadecimal` for the model, as a decimal number; `0` leaves it out."),
+    Setting("DEVICE_VERSION", "8.0.8.17876", "all", None, "The firmware version it reports."),
+    Setting("DEVICE_HOSTNAME", "lab-sw01", "all", None, "Initial device name, until the controller names it."),
+    Setting("DEVICE_IP", None, "all", ipv4,
+            "The address to report when the controller cannot reach the container's own (bridge networking); "
+            "publish the adoption SSH port there (`docs/deploy.md`, \"Networking\").", empty_ok=True),
+    Setting("DEVICE_SSH_PORT", "22", "all", integer(1, 65535),
+            "The port of the agent's SSH server, which a controller's SSH adoption reaches on port 22 of "
+            "`DEVICE_IP`. Below 1024 the container needs `net.ipv4.ip_unprivileged_port_start=0`."),
+    # Lifecycle
+    Setting("DEVICE_FEATURES_OFF", None, "all", features,
+            "Features the backend honours but must not claim, a comma list of `capabilities.FEATURES` names: the "
+            "controller then offers and sends nothing for them, and the switch's own setting is left alone. The "
+            "Catalyst can withhold `lldp-med`, `egress-rate-limit`, `loop-protection`, `dot1x`, `l3-routing`, "
+            "`acl-ip` and `igmp-snooping` (with `igmp-snooping-advanced`) (`docs/cisco.md`, \"Withheld features\"); the "
+            "MikroTik, ICX and EdgeSwitch `igmp-snooping`; a Horaco `lacp`, `isolation`, `storm-control`, `egress-rate-limit` "
+            "and `igmp-snooping`; the others nothing.",
+            empty_ok=True),
+    Setting("FIRST_PUSH", "hold", "real", choice("hold", "apply"),
+            "`hold`: the controller's first config after an adoption is applied only once it matches the switch; "
+            "`apply`: as it comes (`docs/seed.md`)."),
+    Setting("DEVICE_FORGET_ON_REJECT", "0", "all", flag,
+            "`0`: a run of empty-body HTTP 400s on the adopted key (a Forget whose setdefault never arrived) is only "
+            "logged; `1` puts the agent back on the default key, pending. Anyone who can answer the informs can send "
+            "such 400s and then adopt the agent, so set `1` only on a network you trust (`docs/protocol.md`, "
+            "\"Lifecycle\")."),
+    Setting("DEVICE_CONSOLE", "0", "all", flag,
+            "`1` turns on the SSH console (the backend's CLI for a login with the site's device credentials). The "
+            "controller's debug console does not use it (`docs/protocol.md`, \"Device SSH\")."),
+    Setting("DEVICE_ACCEPT_UPGRADE", "0", "all", flag,
+            "`1` makes a firmware upgrade look done: silent for `DEVICE_UPGRADE_SILENCE` seconds, then the new "
+            "version (`docs/protocol.md`). Nothing is installed."),
+    Setting("DEVICE_UPGRADE_SILENCE", "90", "all", integer(0, 3600),
+            "Seconds of silence for an accepted upgrade (the heartbeat goes on meanwhile)."),
+    Setting("DEVICE_CFG_HISTORY", "0", "all", integer(0, 10000),
+            "How many of the controller's past config texts to keep under `STATE_DIR/cfg/`, secrets redacted, for "
+            "comparing versions; `0` keeps none (older copies are deleted at start). The current config is always "
+            "kept, whole, in `system_cfg.txt` (an access point's without the Wi-Fi passwords)."),
+    Setting("HEARTBEAT_MAX_AGE", "300", "image", integer(30),
+            "The health check fails when the agent's loop has not written its heartbeat for this many seconds."),
+    # Controller REST access (seeding)
+    Setting("CONTROLLER_URL", None, "real", None,
+            "Optional REST access to the controller, to write the switch's own port settings into its device record "
+            "after an adoption (`docs/seed.md`): `https://<console>` or a self-hosted controller's "
+            "`https://<host>:8443`.", empty_ok=True),
+    Setting("CONTROLLER_API_KEY", None, "real", None,
+            "A UniFi OS console's API key; or `CONTROLLER_USER` + `CONTROLLER_PASS`. Keep it in an env file.",
+            secret=True, empty_ok=True),
+    Setting("CONTROLLER_USER", None, "real", None, "A self-hosted controller's local admin.", empty_ok=True),
+    Setting("CONTROLLER_PASS", None, "real", None, "That admin's password. Keep it in an env file.",
+            secret=True, empty_ok=True),
+    Setting("CONTROLLER_SITE", "default", "real", None, "The site's short name.", empty_ok=True),
+    Setting("CONTROLLER_CA", None, "real", readable_file,
+            "A PEM file in the container to verify the controller's certificate with.", empty_ok=True),
+    Setting("CONTROLLER_PIN", None, "real", None,
+            "Instead of a CA: the SHA-256 fingerprint of the controller's certificate (a UniFi OS console's own "
+            "self-signed one).", empty_ok=True),
+    Setting("CONTROLLER_INSECURE", "0", "real", flag, "`1` skips the certificate check (a self-signed lab controller)."),
+    # Simulated backend
+    Setting("DEVICE_COPPER_PORTS", "24", "sim", integer(0, 64), "Copper ports, numbered first."),
+    Setting("DEVICE_SFP_PORTS", "2", "sim", integer(0, 16), "SFP+ cages after them; the last port is the uplink."),
+    Setting("DEVICE_COPPER_MEDIA", "GE", "sim", None, "Copper port media: `GE`, or `2P5GE` for 2.5G."),
+    Setting("DEVICE_COPPER_CAPS", "1048623", "sim", integer(0),
+            "Copper `speed_caps` bitmap (`1048687` for 2.5G, as a USW Flex 2.5G reports)."),
+    Setting("DEVICE_COPPER_SPEED", "1000", "sim", integer(10, 100000), "Copper link speed in Mbit/s."),
+    Setting("DEVICE_CLIENTS", "0", "sim", integer(0, 4096), "This many made-up clients on its connected ports."),
+    Setting("DEVICE_FEATURES", "the Catalyst's", "sim", features,
+            "What it claims to the controller, a comma list of `capabilities.FEATURES` names (default: what the "
+            "Catalyst backend honours; empty claims nothing).", empty_ok=True),
+    Setting("DEVICE_POE_PORTS", "all copper ports", "sim", integer(0, 64),
+            "PoE on the first this many copper ports (`0` for none)."),
+    Setting("DEVICE_POE_CAPS", "35", "sim", integer(0, 255),
+            "Their `poe_caps` bits (35: 802.3af, at and bt type 3; add 4 for passive 24 V, 8 for passthrough)."),
+    Setting("DEVICE_POE_BUDGET", "400", "sim", integer(0, 10000), "The PoE budget in watts."),
+    Setting("DEVICE_POE_CYCLE", "5", "sim", number(0), "Seconds a power cycle cuts a port's power."),
+    Setting("DEVICE_STACK_UNITS", "1", "sim", integer(1, 4),
+            "Experimental: `2`-`4` makes it report a stack of that many units, each with the port and PoE settings above "
+            "(`docs/protocol.md`, \"Stacking\"; UniFi Network 10.6.109 made a switch stack of two simulated units, no "
+            "hardware involved)."),
+    # Catalyst backend
+    Setting("CISCO_HOST", None, "cisco", host, "The Catalyst's management address.", required=True),
+    Setting("CISCO_USER", None, "cisco", None, "Its login (privilege 15).", required=True),
+    Setting("CISCO_PW", None, "cisco", None, "Its password. Keep it in an env file.", secret=True, required=True),
+    Setting("CISCO_PORTS", None, "cisco", None,
+            "Port map, UniFi port 1 first, e.g. `Gi1/0/1-24,Te1/1/3-4`.", required=True),
+    Setting("CISCO_APPLY", "0", "cisco", flag,
+            "`1` applies the translated config; `0` only logs the commands it would send."),
+    Setting("CISCO_SAVE", "0", "cisco", flag,
+            "`1` runs `write memory` after every push IOS took without an error; `0` changes the running config "
+            "only."),
+    Setting("CISCO_UPLINK", None, "cisco", integer(0),
+            "UniFi port number of the uplink (unset or `0`: the port the agent takes it to be). DHCP snooping "
+            "trusts only this port (or its port-channel) and stays off without it; 802.1X is not claimed without "
+            "it (it never closes the uplink). Never power-cycled.",
+            empty_ok=True),
+    Setting("CISCO_REQUIRE_UPLINK", "1", "cisco", flag,
+            "`1` stops the informs while the uplink is down (`CISCO_UPLINK`'s port, or every port without it), so "
+            "the controller shows the switch disconnected, as a real one with its uplink unplugged; `0` keeps "
+            "informing (a bench switch managed only out of band)."),
+    Setting("CISCO_STP_MODE", "rapid-pvst", "cisco", choice("rapid-pvst", "mst"),
+            "`mst` runs one tree with UniFi's RSTP switches (`docs/cisco.md`)."),
+    Setting("CISCO_QOS_SOFTMAX", None, "cisco", None,
+            "`100`-`1200` sets `qos queue-softmax-multiplier`, `default` resets it, unset leaves it alone; 1200 "
+            "stops a 3850's microburst drops behind a 10G uplink (`docs/cisco.md`).", empty_ok=True),
+    Setting("CISCO_RADIUS_VRF", None, "cisco", None,
+            "The VRF the switch sends 802.1X's RADIUS requests from, e.g. `Mgmt-vrf` for a Catalyst managed through "
+            "Gi0/0 (unset: the global routing table). The servers come from the controller (`docs/cisco.md`, "
+            "\"802.1X\").", empty_ok=True),
+    Setting("CISCO_RADIUS_SOURCE", None, "cisco", None,
+            "The source interface of those requests, e.g. `GigabitEthernet0/0` (unset: IOS chooses).", empty_ok=True),
+    Setting("CISCO_VERIFY_MIN", "10", "cisco", number(0),
+            "Minutes between drift checks of the running config; `0` turns them off."),
+    Setting("CISCO_STALE_MAX", "600", "cisco", integer(1),
+            "Seconds of failed RESTCONF reads after which the agent stops informing (the controller shows the "
+            "switch disconnected) and the health check fails, until a read works again (`docs/cisco.md`, "
+            "\"Identity pinning\")."),
+    Setting("CISCO_REPIN", "0", "cisco", flag,
+            "`1` replaces the pinned TLS certificate and SSH host key with what the switch presents next, once per "
+            "start (after replacing or resetting a switch); unset it afterwards."),
+    Setting("CISCO_ALLOW_RELOAD", "0", "cisco", flag, "`1` lets the controller's Restart reload the switch."),
+    Setting("CISCO_POWERCYCLE_BOUNCE", "0", "cisco", flag,
+            "`1` turns a PoE power-cycle into a link bounce on a switch without PoE."),
+    Setting("CISCO_POWERCYCLE_PAUSE", "5", "cisco", number(0), "Seconds the bounced port stays down."),
+    # MikroTik backend
+    Setting("ROUTEROS_HOST", None, "routeros", host, "The switch's management address.", required=True),
+    Setting("ROUTEROS_PORT", "443", "routeros", integer(1, 65535), "The port of its HTTPS service (`www-ssl`)."),
+    Setting("ROUTEROS_USER", None, "routeros", None, "Its login (`docs/routeros.md` has the group it needs).",
+            required=True),
+    Setting("ROUTEROS_PW", None, "routeros", None, "Its password. Keep it in an env file.", secret=True, required=True),
+    Setting("ROUTEROS_PORTS", None, "routeros", routeros_ports,
+            "Port map, UniFi port 1 first, e.g. `ether1-24,sfp-sfpplus1-2`.", required=True),
+    Setting("ROUTEROS_BRIDGE", "bridge", "routeros", None, "The bridge those ports are in."),
+    Setting("ROUTEROS_APPLY", "0", "routeros", flag, "`1` applies the translated config; `0` only logs what differs."),
+    Setting("ROUTEROS_READ_ONLY", "0", "routeros", flag,
+            "`1` only shows the switch: nothing is ever sent that could change it, the controller is offered no switch "
+            "feature, and its config is ignored (`docs/routeros.md`, \"Read-only\")."),
+    Setting("ROUTEROS_READ_EVERY", "0", "routeros", integer(0, 300),
+            "Seconds between readings of the switch, for one with a slow CPU; `0` reads it before every inform."),
+    Setting("ROUTEROS_UPLINK", None, "routeros", integer(0),
+            "UniFi port number of the uplink (unset or `0`: the port the agent takes it to be).", empty_ok=True),
+    Setting("ROUTEROS_ROLLBACK", "60", "routeros", integer(30, 600),
+            "Seconds after which the switch undoes a change the agent has not confirmed (`docs/routeros.md`, "
+            "\"Applying\")."),
+    Setting("ROUTEROS_ALLOW_REBOOT", "0", "routeros", flag,
+            "`1` lets the controller's Restart restart the switch (its login needs the `reboot` policy)."),
+    Setting("ROUTEROS_POE", "0", "routeros", integer(0, 10000),
+            "The switch's PoE budget in watts, which turns PoE on in the controller; `0` leaves PoE alone. Written from "
+            "MikroTik's manual and never run on a switch (`docs/routeros.md`, \"PoE\")."),
+    Setting("ROUTEROS_REPIN", "0", "routeros", flag,
+            "`1` replaces the pinned TLS certificate with what the switch presents next, once per start; unset it "
+            "afterwards."),
+    # MikroTik SwOS Lite and full SwOS backends
+    Setting("SWOS_HOST", None, "swos_any", host, "The switch's management address.", required=True),
+    Setting("SWOS_PORT", "80", "swos_any", integer(1, 65535), "The port of its web page (HTTP only)."),
+    Setting("SWOS_USER", None, "swos_any", None, "Its login, `admin` on SwOS.", required=True),
+    Setting("SWOS_PW", None, "swos_any", None, "Its password. Keep it in an env file.", secret=True, required=True),
+    Setting("SWOS_SFP", "2", "swos", integer(0, 48), "How many of its ports, the last ones, are SFP+ cages."),
+    Setting("SWOS_APPLY", "0", "swos_any", flag, "`1` applies the translated config; `0` only logs what differs."),
+    Setting("SWOS_UPLINK", None, "swos_any", integer(0),
+            "Port number of the uplink, required with `SWOS_APPLY=1`: its untagged VLAN and link are never changed "
+            "(unset or `0`: the port the agent takes it to be).", empty_ok=True),
+    Setting("SWOS_PROTECT", None, "swos_any", port_numbers,
+            "Ports the agent must never change, e.g. `3,5-7`: a config that would change anything on one is refused whole "
+            "(`docs/swos.md`, \"Where the agent may run\"; `docs/swos_full.md`, \"Changing the switch\").", empty_ok=True),
+    Setting("SWOS_POE_BUDGET", "0", "swos_full", integer(0, 10000),
+            "The switch's PoE budget in watts, from its data sheet (450 on a CRS328-24P-4S+), which shows PoE in the "
+            "controller; `0` leaves PoE out."),
+    Setting("SWOS_SHOW_VLANS", "0", "swos_full", flag,
+            "`1` tells the controller that the switch has VLANs, so its record can hold the VLANs of each port. A VLAN "
+            "changed there is only logged, unless `SWOS_APPLY=1`, which always tells it."),
+    # TP-Link Easy Smart backend
+    Setting("ZYXEL_HOST", None, "zyxel", host, "The switch's HTTPS management address.", required=True),
+    Setting("ZYXEL_PORT", "443", "zyxel", integer(1, 65535), "The switch's HTTPS management port."),
+    Setting("ZYXEL_PW", None, "zyxel", None, "The switch's web UI password.", required=True, secret=True),
+    Setting("ZYXEL_UPLINK", None, "zyxel", integer(1, 12), "Physical uplink port. If omitted, use the shared uplink detection."),
+    Setting("ZYXEL_UPLINK_PEER_MAC", None, "zyxel", mac, "UniFi device MAC of the manually configured upstream switch."),
+    Setting("ZYXEL_UPLINK_PEER_PORT", None, "zyxel", integer(1, 256), "Physical port on the upstream switch."),
+    Setting("ZYXEL_UPLINK_SNMP_HOST", None, "zyxel", ipv4, "Optional management IPv4 address of the switch on the other end of the Zyxel uplink."),
+    Setting("ZYXEL_UPLINK_SNMP_IFINDEX", None, "zyxel", integer(1, 2147483647), "IF-MIB index of the directly connected parent port."),
+    Setting("ZYXEL_UPLINK_SNMP_COMMUNITY", None, "zyxel", None, "Read-only SNMPv2c community for the parent switch. The community travels in clear text.", secret=True),
+    Setting("ZYXEL_REPIN", "0", "zyxel", flag, "Set to 1 for one run after a verified HTTPS certificate replacement."),
+    Setting("TPLINK_HOST", None, "tplink", host, "The switch's management address.", required=True),
+    Setting("TPLINK_PORT", "80", "tplink", integer(1, 65535), "The port of its web page (HTTP only)."),
+    Setting("TPLINK_USER", None, "tplink", None, "Its login, usually `admin`.", required=True),
+    Setting("TPLINK_PW", None, "tplink", None,
+            "Its password. It travels in clear text; keep it in an env file.", secret=True, required=True),
+    Setting("TPLINK_UPLINK", None, "tplink", integer(1, 48),
+            "Port number of the uplink: its untagged VLAN and link are never changed.", required=True),
+    Setting("TPLINK_PROTECT", None, "tplink", port_numbers,
+            "Ports the agent must never change, e.g. `3,5-7`: a config that would change anything on one is refused whole "
+            "(`docs/tplink.md`, \"Where the agent may run\").", empty_ok=True),
+    Setting("TPLINK_APPLY", "0", "tplink", flag, "`1` applies the translated config; `0` only logs what differs."),
+    Setting("TPLINK_READ_ONLY", "0", "tplink", flag,
+            "`1` only shows the switch: the agent asks for its login and four pages, and refuses to send anything else. "
+            "The controller is offered no VLANs."),
+    # Horaco backend
+    Setting("HORACO_HOST", None, "horaco", host, "The switch's management address.", required=True),
+    Setting("HORACO_PORT", "80", "horaco", integer(1, 65535), "The port of its web page (HTTP only)."),
+    Setting("HORACO_USER", None, "horaco", None, "Its login, usually `admin`.", required=True),
+    Setting("HORACO_PW", None, "horaco", None,
+            "Its password. It travels in clear text; keep it in an env file.", secret=True, required=True),
+    Setting("HORACO_UPLINK", None, "horaco", integer(0, 48),
+            "Port number of the uplink: its untagged VLAN and link are never changed. Unset or `0`, the port the "
+            "agent takes it to be is shown as the uplink and nothing is ever written.", empty_ok=True),
+    Setting("HORACO_PROTECT", None, "horaco", port_numbers,
+            "Ports the agent must never change, e.g. `3,5-7`: a config that would change anything on one is refused whole "
+            "(`docs/horaco.md`, \"Where the agent may run\").", empty_ok=True),
+    Setting("HORACO_APPLY", "0", "horaco", flag,
+            "`1` applies the translated config, on the switches it was tested on (`docs/horaco.md`); `0` only logs what it "
+            "would send."),
+    Setting("HORACO_READ_ONLY", "0", "horaco", flag,
+            "`1` only shows the switch: the controller is offered no VLANs, and its config is compared and logged."),
+    Setting("HORACO_STP", "0", "horaco", flag,
+            "`1` lets the controller set spanning tree: on or off, the bridge priority and edge ports. The switch passes nothing on for "
+            "half a minute when it starts (`docs/horaco.md`, \"Spanning tree\")."),
+    Setting("HORACO_ALLOW_REBOOT", "0", "horaco", flag, "`1` lets the controller's Restart restart the switch."),
+    # RTLPlayground backend
+    Setting("RTLP_HOST", None, "rtlplayground", host, "The switch's management address.", required=True),
+    Setting("RTLP_PORT", "80", "rtlplayground", integer(1, 65535), "The port of its web page (HTTP)."),
+    Setting("RTLP_PW", None, "rtlplayground", None,
+            "Its web UI password. It travels in clear text; keep it in an env file.", secret=True, required=True),
+    Setting("RTLP_UPLINK", None, "rtlplayground", integer(0, 48),
+            "Port number of the uplink: its untagged VLAN and link are never changed.", empty_ok=True),
+    Setting("RTLP_PROTECT", None, "rtlplayground", port_numbers,
+            "Ports the agent must never change, e.g. `3,5-7`: a config that would change anything on one is refused whole.",
+            empty_ok=True),
+    Setting("RTLP_POE", "1", "rtlplayground", flag,
+            "`1` reads and controls PoE via `/poe.json` and `poe port`; `0` ignores PoE."),
+    Setting("RTLP_APPLY", "0", "rtlplayground", flag,
+            "`1` applies the translated config via `POST /cmd`; `0` only logs what it would send."),
+    Setting("RTLP_READ_ONLY", "0", "rtlplayground", flag,
+            "`1` only shows the switch: the controller is offered no VLANs, and its config is compared and logged."),
+    # Juniper backend
+    Setting("JUNOS_HOST", None, "junos", host, "The switch's management address.", required=True),
+    Setting("JUNOS_PORT", "22", "junos", integer(1, 65535), "The SSH port that answers NETCONF (22, or 830)."),
+    Setting("JUNOS_USER", None, "junos", None, "Its login (`docs/junos.md` has the class it needs).", required=True),
+    Setting("JUNOS_PW", None, "junos", None, "Its password. Keep it in an env file.", secret=True, required=True),
+    Setting("JUNOS_PORTS", None, "junos", port_list,
+            "Port map, UniFi port 1 first, e.g. `ge-0/0/0-23,xe-0/1/0-1`.", required=True),
+    Setting("JUNOS_APPLY", "0", "junos", flag, "`1` applies the translated config; `0` only logs what differs."),
+    Setting("JUNOS_UPLINK", None, "junos", integer(0),
+            "UniFi port number of the uplink (unset or `0`: the port the agent takes it to be).", empty_ok=True),
+    Setting("JUNOS_ROLLBACK", "2", "junos", integer(1, 60),
+            "Minutes after which Junos undoes a commit the agent has not confirmed (`docs/junos.md`, \"Applying\")."),
+    Setting("JUNOS_ALLOW_REBOOT", "0", "junos", flag, "`1` lets the controller's Restart restart the switch."),
+    Setting("JUNOS_REPIN", "0", "junos", flag,
+            "`1` replaces the pinned SSH host key with what the switch presents next, once per start; unset it "
+            "afterwards."),
+    # Brocade and Ruckus ICX backend 
+    Setting("FASTIRON_HOST", None, "fastiron", host, "The switch's management address.", required=True),
+    Setting("FASTIRON_PORT", "22", "fastiron", integer(1, 65535), "Its SSH port."),
+    Setting("FASTIRON_USER", None, "fastiron", None, "Its login (`docs/fastiron.md`).", required=True),
+    Setting("FASTIRON_PW", None, "fastiron", None, "Its password. Keep it in an env file.", secret=True, required=True),
+    Setting("FASTIRON_ENABLE_PW", None, "fastiron", None,
+            "The `enable` password, for a login that starts at the user level (`>`). Keep it in an env file.", secret=True,
+            empty_ok=True),
+    Setting("FASTIRON_PORTS", "auto", "fastiron", icx_list,
+            "`auto` (every port but the stacking ones, in the switch's order) or ports, UniFi port 1 first, e.g. "
+            "`1/1/1-48,1/2/1-4`. The agent logs the map it uses."),
+    Setting("FASTIRON_UPLINK", None, "fastiron", integer(0),
+            "UniFi port number of the uplink, required with `FASTIRON_APPLY=1`: its untagged VLAN and link are never changed. "
+            "Unset or `0`, the port the agent takes it to be is shown as the uplink.", empty_ok=True),
+    Setting("FASTIRON_PROTECT", None, "fastiron", port_numbers,
+            "Ports the agent must never change, e.g. `3,5-7`: a config that would change anything on one is refused whole "
+            "(`docs/fastiron.md`, \"Where the agent may run\").", empty_ok=True),
+    Setting("FASTIRON_APPLY", "0", "fastiron", flag,
+            "`1` applies the translated config, on FastIron 08.0.95; `0` only logs what it would send."),
+    Setting("FASTIRON_SAVE", "1", "fastiron", flag,
+            "`0` never saves a change on the switch: turning it off and on undoes everything the agent did."),
+    Setting("FASTIRON_READ_ONLY", "0", "fastiron", flag,
+            "`1` only shows the switch: the controller is offered no VLANs, and its config is compared and logged."),
+    Setting("FASTIRON_POE", "0", "fastiron", flag,
+            "`1` shows PoE (`show inline power`). UniFi then also offers PoE Off and Power Cycle, which do nothing "
+            "without `FASTIRON_APPLY=1` (`docs/fastiron.md`, \"PoE\")."),
+    Setting("FASTIRON_REPIN", "0", "fastiron", flag,
+            "`1` replaces the pinned SSH host key with what the switch presents next, once per start; unset it "
+            "afterwards."),
+    # Cisco 350 and 550 series backend
+    Setting("SG350_HOST", None, "sg350", host, "The switch's management address.", required=True),
+    Setting("SG350_PORT", "22", "sg350", integer(1, 65535), "Its SSH port."),
+    Setting("SG350_USER", None, "sg350", None, "Its login (`docs/sg350.md`).", required=True),
+    Setting("SG350_PW", None, "sg350", None, "Its password. Keep it in an env file.", secret=True, required=True),
+    Setting("SG350_ENABLE_PW", None, "sg350", None,
+            "The `enable` password, for a login that starts at the user level (`>`). Keep it in an env file.", secret=True,
+            empty_ok=True),
+    Setting("SG350_PORTS", "auto", "sg350", sg350_list,
+            "`auto` (every port, in the switch's order) or ports, UniFi port 1 first, e.g. `gi1-24,te1-4` or `gi1/0/1-24`. The agent "
+            "logs the map it uses."),
+    Setting("SG350_UPLINK", None, "sg350", integer(0),
+            "UniFi port number of the uplink, required with `SG350_APPLY=1`: its untagged VLAN and link are never changed. "
+            "Unset or `0`, the port the agent takes it to be is shown as the uplink.", empty_ok=True),
+    Setting("SG350_PROTECT", None, "sg350", port_numbers,
+            "Ports the agent must never change, e.g. `3,5-7`: a config that would change anything on one is refused whole "
+            "(`docs/sg350.md`, \"Where the agent may run\").", empty_ok=True),
+    Setting("SG350_APPLY", "0", "sg350", flag,
+            "`1` applies the translated config, on firmware 2; `0` only logs what it would send."),
+    Setting("SG350_SAVE", "1", "sg350", flag,
+            "`0` never saves a change on the switch: turning it off and on undoes everything the agent did."),
+    Setting("SG350_READ_ONLY", "0", "sg350", flag,
+            "`1` only shows the switch: the controller is offered no VLANs, and its config is compared and logged."),
+    Setting("SG350_REPIN", "0", "sg350", flag,
+            "`1` replaces the pinned SSH host key with what the switch presents next, once per start; unset it "
+            "afterwards."),
+    # Ubiquiti EdgeSwitch backend
+    Setting("EDGESWITCH_HOST", None, "edgeswitch", host, "The switch's management address.", required=True),
+    Setting("EDGESWITCH_PORT", "22", "edgeswitch", integer(1, 65535), "Its SSH port."),
+    Setting("EDGESWITCH_USER", None, "edgeswitch", None, "Its login (`docs/edgeswitch.md`).", required=True),
+    Setting("EDGESWITCH_PW", None, "edgeswitch", None, "Its password. Keep it in an env file.", secret=True, required=True),
+    Setting("EDGESWITCH_ENABLE_PW", None, "edgeswitch", None,
+            "The `enable` password, if the switch asks for one. Keep it in an env file.", secret=True, empty_ok=True),
+    Setting("EDGESWITCH_PORTS", "auto", "edgeswitch", edgeswitch_list,
+            "`auto` (every port, in the switch's order) or ports, UniFi port 1 first, e.g. `0/1-16`. The agent logs the map "
+            "it uses."),
+    Setting("EDGESWITCH_UPLINK", None, "edgeswitch", integer(0),
+            "UniFi port number of the uplink, required with `EDGESWITCH_APPLY=1`: its untagged VLAN and link are never changed. "
+            "Unset or `0`, the port the agent takes it to be is shown as the uplink.", empty_ok=True),
+    Setting("EDGESWITCH_PROTECT", None, "edgeswitch", port_numbers,
+            "Ports the agent must never change, e.g. `3,5-7`: a config that would change anything on one is refused whole "
+            "(`docs/edgeswitch.md`, \"Where the agent may run\").", empty_ok=True),
+    Setting("EDGESWITCH_APPLY", "0", "edgeswitch", flag,
+            "`1` applies the translated config; `0` only logs what it would send."),
+    Setting("EDGESWITCH_SAVE", "1", "edgeswitch", flag,
+            "`0` never saves a change on the switch: turning it off and on undoes everything the agent did."),
+    Setting("EDGESWITCH_POE", "0", "edgeswitch", flag,
+            "`1` shows PoE and lets the controller switch it on and off (`docs/edgeswitch.md`, \"PoE\")."),
+    Setting("EDGESWITCH_ALLOW_REBOOT", "0", "edgeswitch", flag,
+            "`1` lets the controller's Restart restart the switch. It comes back with the settings it saved last."),
+    Setting("EDGESWITCH_READ_ONLY", "0", "edgeswitch", flag,
+            "`1` only shows the switch: the controller is offered no VLANs, and its config is compared and logged."),
+    Setting("EDGESWITCH_REPIN", "0", "edgeswitch", flag,
+            "`1` replaces the pinned SSH host key with what the switch presents next, once per start; unset it "
+            "afterwards."),
+    # EnGenius Private Cloud (EPC) read-only access point backend
+    Setting("EPC_URL", None, "engenius", inform_url, "The EPC controller's base URL, e.g. `https://engenius.example.com`.", required=True),
+    Setting("EPC_EMAIL", None, "engenius", None, "EPC login email.", required=True),
+    Setting("EPC_PASSWORD", None, "engenius", None, "EPC login password.", secret=True, required=True),
+    Setting("EPC_TIMEZONE", "UTC", "engenius", None, "Timezone header sent to `/api/v1/user/auth`."),
+    Setting("EPC_TLS_PIN", "0", "engenius", flag, "`1` pins a self-signed TLS certificate on first use (`pin.py`) instead of validating against system CAs."),
+    Setting("EPC_REPIN", "0", "engenius", flag, "`1` replaces the pinned TLS certificate once per start (when `EPC_TLS_PIN=1`); unset it afterwards."),
+    Setting("EPC_AP_MAC", None, "engenius", mac, "Target AP MAC address on EPC (recommended when EPC manages multiple APs).", empty_ok=True),
+    Setting("EPC_AP_ID", None, "engenius", None, "Target AP ID on EPC (alternative to `EPC_AP_MAC`).", empty_ok=True),
+    Setting("EPC_AP_NAME", None, "engenius", None, "Target AP name on EPC (alternative to `EPC_AP_MAC`).", empty_ok=True),
+    Setting("EPC_ACTIVE_WINDOW", "300", "engenius", integer(30, 86400), "Seconds behind AP `last_seen` for a client to count as connected."),
+    Setting("EPC_UPLINK_MAC", None, "engenius", mac, "Optional upstream switch MAC address reported in `lldp_table` for UniFi topology placement.", empty_ok=True),
+    Setting("EPC_UPLINK_PORT", None, "engenius", integer(1), "Optional upstream switch port number paired with `EPC_UPLINK_MAC`.", empty_ok=True),
+    # SNMP backend (read-only)
+    Setting("SNMP_HOST", None, "snmp", host, "The switch's management address.", required=True),
+    Setting("SNMP_PORT", "161", "snmp", integer(1, 65535), "Its SNMP port."),
+    Setting("SNMP_COMMUNITY", None, "snmp", None,
+            "Its read-only SNMPv2c community. It travels in clear text; keep it in an env file.", secret=True,
+            required=True),
+    Setting("SNMP_PORTS", "auto", "snmp", index_list,
+            "`auto` (every Ethernet interface but a Catalyst's `Fa0`, in the switch's order) or interface numbers (ifIndex), UniFi port 1 "
+            "first, e.g. `1-24,49-52`. The agent logs the map it uses."),
+    Setting("SNMP_UPLINK", None, "snmp", integer(0),
+            "UniFi port number of the uplink (unset or `0`: the port the agent takes it to be).", empty_ok=True),
+    Setting("SNMP_POE", "0", "snmp", flag,
+            "`1` shows PoE. UniFi then also offers PoE Off and Power Cycle, which work only on a Catalyst with `CATALYST_APPLY=1` "
+            "(`docs/snmp.md`, \"PoE\")."),
+    # Changing a Netgear GS348T, on top of the SNMP backend
+    Setting("GS348T_CONTROL", "0", "snmp", choice("0", "1"),
+            "`1` lets the controller change a Netgear GS348T: VLANs, port on or off, port names (`docs/gs348t.md`)."),
+    Setting("GS348T_APPLY", "0", "snmp", choice("0", "1"),
+            "`0` only logs what would change; `1` changes the switch. Needs `GS348T_CONTROL=1`."),
+    Setting("GS348T_WRITE_COMMUNITY", None, "snmp", None,
+            "Its read-write SNMPv2c community. Required with `GS348T_APPLY=1`; keep it in an env file.", secret=True),
+    Setting("GS348T_PROTECT", "", "snmp", portcfg.port_numbers,
+            "Ports that must never change, e.g. `3,5-7`: a config that would change one is refused.", empty_ok=True),
+    Setting("GS348T_MAX_PORTS", "8", "snmp", integer(1, 52),
+            "Refuse a config that changes the untagged VLAN or the state of more ports than this at once."),
+    Setting("GS348T_MGMT_VLAN", "", "snmp", mgmt_vlan,
+            "How the agent reaches the switch over the uplink: `untagged`, or the number of the tagged VLAN. Unset: not known, "
+            "so no tagged VLAN may leave the uplink. A wrong value can cut the switch off (`docs/gs348t.md`).", empty_ok=True),
+    # Changing a Catalyst with classic IOS, on top of the SNMP backend
+    Setting("CATALYST_CONTROL", "0", "snmp", choice("0", "1"),
+            "`1` lets the controller change a Catalyst 2960, 3560 or 3750 with classic IOS: VLANs, port on or off, port names, PoE "
+            "(`docs/catalyst-snmp.md`)."),
+    Setting("CATALYST_APPLY", "0", "snmp", choice("0", "1"),
+            "`0` only logs what would change; `1` changes the switch. Needs `CATALYST_CONTROL=1`."),
+    Setting("CATALYST_WRITE_COMMUNITY", None, "snmp", None,
+            "Its read-write SNMPv2c community. Required with `CATALYST_APPLY=1`; keep it in an env file.", secret=True),
+    Setting("CATALYST_SAVE", "0", "snmp", choice("0", "1"),
+            "`1` saves the switch's config after a change, everything it runs included. `0`: a restart of the switch brings back what "
+            "was saved before."),
+    Setting("CATALYST_PROTECT", "", "snmp", portcfg.port_numbers,
+            "Ports that must never change, e.g. `3,5-7`: a config that would change one is refused.", empty_ok=True),
+    Setting("CATALYST_MAX_PORTS", "8", "snmp", integer(1, 52),
+            "Refuse a config that changes the untagged VLAN, the kind (access or trunk) or the state of more ports than this at once."),
+]
+
+BY_NAME = {s.name: s for s in SPEC}
+SCOPES = {"all": "all", "real": "all but sim", "sim": "sim", "cisco": "cisco", "routeros": "routeros",
+          "swos": "swos", "swos_full": "swos_full", "swos_any": "swos, swos_full", "tplink": "tplink", "horaco": "horaco", "rtlplayground": "rtlplayground", "junos": "junos", "fastiron": "fastiron", "edgeswitch": "edgeswitch", "sg350": "sg350",
+          "snmp": "snmp", "engenius": "engenius", "zyxel": "zyxel", "image": "health check"}
+
+
+# --- checking ----------------------------------------------------------------------------------------------------
+
+def _shown(setting, value):
+    return "(hidden)" if setting.secret else repr(value)
+
+
+# What the backends on polled.PolledBackend can withhold: their `optional` (tests/test_settings.py compares), here because
+# importing one reads its settings before they are checked.
+OPTIONAL = {
+    "routeros": frozenset({"igmp-snooping"}),
+    "fastiron": frozenset({"igmp-snooping"}),
+    "edgeswitch": frozenset({"igmp-snooping"}),
+    "horaco": frozenset({"lacp", "isolation", "storm-control", "egress-rate-limit", "igmp-snooping"}),
+}
+
+
+def validate(env):
+    """(errors, warnings): lists of one-line messages for the environment `env` (a mapping)."""
+    errors, warnings = [], []
+    backend = env.get("DEVICE_BACKEND", "sim")
+
+    for name in sorted(env):
+        if name.startswith(PREFIXES) and name not in BY_NAME:
+            close = [s.name for s in SPEC if _close(name, s.name)]
+            errors.append(f"{name}: not a setting of this agent" + (f" (did you mean {close[0]}?)" if close else ""))
+
+    for s in SPEC:
+        value = env.get(s.name)
+        runs = s.scope in ("all", "image", backend) or (s.scope == "real" and backend != "sim") \
+            or (s.scope == "swos_any" and backend in ("swos", "swos_full"))
+        if value is None:
+            if s.required and runs:
+                errors.append(f"{s.name}: required with DEVICE_BACKEND={backend}")
+            continue
+        if not runs:
+            warnings.append(f"{s.name}: ignored with DEVICE_BACKEND={backend}")
+            continue
+        if value == "":
+            if s.name == "SWOS_PW" and backend == "swos_full":   # SwOS ships without one, and reading must not need a change
+                warnings.append("SWOS_PW: empty; anybody who reaches the switch can change it, so set a password there")
+            elif not s.empty_ok:
+                errors.append(f"{s.name}: set but empty; remove it to use the default"
+                              + (f" ({s.default})" if s.default else ""))
+            continue
+        if value != value.strip():
+            errors.append(f"{s.name}: {_shown(s, value)} has leading or trailing spaces")
+            continue
+        if s.check:
+            try:
+                s.check(value)
+            except ValueError as exc:
+                errors.append(f"{s.name}={_shown(s, value)}: {exc}")
+    if errors:
+        return errors, warnings
+
+    if backend == "zyxel" and any(env.get(k) for k in ("ZYXEL_UPLINK_PEER_MAC", "ZYXEL_UPLINK_PEER_PORT")):
+        if not all(env.get(k) for k in ("ZYXEL_UPLINK", "ZYXEL_UPLINK_PEER_MAC", "ZYXEL_UPLINK_PEER_PORT")):
+            errors.append("Zyxel topology requires ZYXEL_UPLINK, ZYXEL_UPLINK_PEER_MAC and ZYXEL_UPLINK_PEER_PORT together.")
+
+    zyxel_snmp = ("ZYXEL_UPLINK_SNMP_HOST", "ZYXEL_UPLINK_SNMP_IFINDEX", "ZYXEL_UPLINK_SNMP_COMMUNITY")
+    if backend == "zyxel" and any(env.get(k) for k in zyxel_snmp):
+        if not (env.get("ZYXEL_UPLINK") and all(env.get(k) for k in zyxel_snmp)):
+            errors.append("Zyxel uplink octets require ZYXEL_UPLINK and all three ZYXEL_UPLINK_SNMP settings.")
+
+    # Checks that use the agent's own parsers, once every value above is well-formed (importing cisco reads some
+    # of them at import time).
+    if backend == "cisco":
+        import cisco
+        try:
+            ports = cisco.expand_ports(env["CISCO_PORTS"])
+        except ValueError as exc:
+            errors.append(f"CISCO_PORTS={env['CISCO_PORTS']!r}: {exc}; expected e.g. Gi1/0/1-24,Te1/1/3-4")
+            ports = None
+        uplink = env.get("CISCO_UPLINK")
+        if ports and uplink and int(uplink) > len(ports):
+            errors.append(f"CISCO_UPLINK={uplink}: not a port in CISCO_PORTS (1-{len(ports)})")
+        if env.get("CISCO_QOS_SOFTMAX"):
+            try:
+                cisco.qos_softmax(env["CISCO_QOS_SOFTMAX"])
+            except ValueError as exc:
+                errors.append(f"CISCO_QOS_SOFTMAX={env['CISCO_QOS_SOFTMAX']!r}: "
+                              + (str(exc) if "IOS" in str(exc) else "must be 100-1200 or default"))
+        off = {f for f in env.get("DEVICE_FEATURES_OFF", "").split(",") if f}
+        if off - cisco.CiscoBackend.optional:
+            errors.append(f"DEVICE_FEATURES_OFF: the Catalyst backend cannot withhold "
+                          f"{', '.join(sorted(off - cisco.CiscoBackend.optional))}; it can withhold "
+                          f"{', '.join(sorted(cisco.CiscoBackend.optional))}")
+        if not (uplink and int(uplink)) and "dot1x" not in off:
+            warnings.append("CISCO_UPLINK unset: 802.1X is not claimed (any port could be the uplink, which it must "
+                            "never close)")
+        import cisco_dot1x
+        try:
+            cisco_dot1x.settings(env.get("CISCO_RADIUS_VRF", ""), env.get("CISCO_RADIUS_SOURCE", ""))
+        except ValueError as exc:
+            errors.append(str(exc))
+    if backend in ("routeros", "junos"):
+        up, ports = ("ROUTEROS_UPLINK", "ROUTEROS_PORTS") if backend == "routeros" else ("JUNOS_UPLINK", "JUNOS_PORTS")
+        count = len(portcfg.expand_ports(env[ports], bare=backend == "routeros"))
+        if int(env.get(up) or 0) > count:
+            errors.append(f"{up}={env[up]}: not a port in {ports} (1-{count})")
+    if backend == "routeros" and env.get("ROUTEROS_READ_ONLY") == "1":
+        for name in ("ROUTEROS_APPLY", "ROUTEROS_ALLOW_REBOOT"):
+            if env.get(name) == "1":
+                errors.append(f"{name}=1: not possible with ROUTEROS_READ_ONLY=1")
+        if int(env.get("ROUTEROS_POE") or 0):
+            errors.append(f"ROUTEROS_POE={env['ROUTEROS_POE']}: not possible with ROUTEROS_READ_ONLY=1")
+    if backend in ("swos", "swos_full") and env.get("SWOS_APPLY") == "1" and not int(env.get("SWOS_UPLINK") or 0):
+        errors.append("SWOS_UPLINK: required with SWOS_APPLY=1 (nothing on SwOS undoes a change that cuts the agent off)")
+    if backend == "tplink" and env.get("TPLINK_READ_ONLY") == "1" and env.get("TPLINK_APPLY") == "1":
+        errors.append("TPLINK_APPLY=1: not possible with TPLINK_READ_ONLY=1")
+    if backend == "swos_full" and env.get("SWOS_APPLY") == "1":
+        warnings.append("SWOS_APPLY=1: changing a switch on full SwOS is only tried on one switch (docs/swos_full.md)")
+    if backend == "horaco" and env.get("HORACO_APPLY") == "1":
+        if not int(env.get("HORACO_UPLINK") or 0):
+            errors.append("HORACO_UPLINK: required with HORACO_APPLY=1 (nothing on the switch undoes a change that cuts the agent off)")
+        if env.get("HORACO_READ_ONLY") == "1":
+            errors.append("HORACO_APPLY=1: not possible with HORACO_READ_ONLY=1")
+    if backend == "horaco" and env.get("HORACO_READ_ONLY") == "1":
+        for name in ("HORACO_STP", "HORACO_ALLOW_REBOOT"):
+            if env.get(name) == "1":
+                errors.append(f"{name}=1: not possible with HORACO_READ_ONLY=1")
+    if backend == "rtlplayground" and env.get("RTLP_APPLY") == "1":
+        if not int(env.get("RTLP_UPLINK") or 0):
+            errors.append("RTLP_UPLINK: required with RTLP_APPLY=1 (nothing on the switch undoes a change that cuts the agent off)")
+        if env.get("RTLP_READ_ONLY") == "1":
+            errors.append("RTLP_APPLY=1: not possible with RTLP_READ_ONLY=1")
+    for name in ("EDGESWITCH", "FASTIRON", "SG350"):
+        if backend == name.lower() and env.get(f"{name}_APPLY") == "1":
+            if not int(env.get(f"{name}_UPLINK") or 0):
+                errors.append(f"{name}_UPLINK: required with {name}_APPLY=1 (nothing on the switch undoes a change that cuts "
+                              "the agent off)")
+            if env.get(f"{name}_READ_ONLY") == "1":
+                errors.append(f"{name}_APPLY=1: not possible with {name}_READ_ONLY=1")
+    if backend in ("routeros", "swos", "swos_full", "tplink", "horaco", "rtlplayground", "junos", "fastiron", "edgeswitch", "sg350", "snmp", "zyxel"):
+        can = OPTIONAL.get(backend, frozenset())
+        off = sorted({f for f in env.get("DEVICE_FEATURES_OFF", "").split(",") if f} - can)
+        if off:
+            errors.append(f"DEVICE_FEATURES_OFF: this backend cannot withhold {', '.join(off)}; it can withhold "
+                          f"{', '.join(sorted(can)) or 'nothing'}")
+    if backend == "snmp":
+        for name in ("GS348T", "CATALYST"):
+            if env.get(f"{name}_APPLY") == "1":
+                if env.get(f"{name}_CONTROL") != "1":
+                    errors.append(f"{name}_APPLY=1: not possible without {name}_CONTROL=1")
+                if not env.get(f"{name}_WRITE_COMMUNITY"):
+                    errors.append(f"{name}_WRITE_COMMUNITY: required with {name}_APPLY=1")
+            if env.get(f"{name}_CONTROL") == "1" and not int(env.get("SNMP_UPLINK") or 0):
+                errors.append(f"SNMP_UPLINK: required with {name}_CONTROL=1 (the port that is never cut off)")
+        if env.get("GS348T_CONTROL") == env.get("CATALYST_CONTROL") == "1":
+            errors.append("GS348T_CONTROL and CATALYST_CONTROL: set only one")
+    if backend != "sim":
+        import controller_api
+        if env.get("CONTROLLER_URL"):
+            try:
+                controller_api.Controller.from_env(env)
+            except (ValueError, OSError) as exc:   # ssl errors are OSErrors (a CONTROLLER_CA that is no PEM)
+                errors.append(f"CONTROLLER_*: {exc}")
+        else:
+            stray = sorted(n for n in env if n.startswith("CONTROLLER_") and n in BY_NAME and env[n])
+            if stray:
+                warnings.append(f"{', '.join(stray)}: ignored without CONTROLLER_URL")
+    if backend == "sim" and int(env.get("DEVICE_COPPER_PORTS", "24")) + int(env.get("DEVICE_SFP_PORTS", "2")) < 1:
+        errors.append("DEVICE_COPPER_PORTS + DEVICE_SFP_PORTS: the switch needs at least one port")
+    return errors, warnings
+
+
+def _close(a, b):
+    """Names one typo apart (a letter missing, extra, changed or two swapped), for the "did you mean" hint."""
+    if abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        diff = [i for i in range(len(a)) if a[i] != b[i]]
+        return len(diff) == 1 or (len(diff) == 2 and diff[1] == diff[0] + 1 and a[diff[0]] == b[diff[1]]
+                                  and a[diff[1]] == b[diff[0]])
+    short, long_ = sorted((a, b), key=len)
+    return any(long_[:i] + long_[i + 1:] == short for i in range(len(long_)))
+
+
+def check_state_dir(path):
+    """None when the agent can keep its state in `path`, or why not."""
+    try:
+        os.makedirs(path, exist_ok=True)
+        probe = os.path.join(path, ".write-test")
+        with open(probe, "w") as fh:
+            fh.write("ok")
+        os.remove(probe)
+    except OSError as exc:
+        return (f"STATE_DIR={path!r}: not writable by uid {os.getuid()} ({exc.strerror}); mount a volume there "
+                f"that this user can write")
+    return None
+
+
+def check_or_exit(env=None, out=sys.stderr):
+    """Validate the environment; print every problem and exit EX_CONFIG when there is one."""
+    env = os.environ if env is None else env
+    errors, warnings = validate(env)
+    if not errors:
+        problem = check_state_dir(env.get("STATE_DIR", BY_NAME["STATE_DIR"].default))
+        if problem:
+            errors.append(problem)
+    for w in warnings:
+        print(f"settings: warning: {w}", file=out)
+    if errors:
+        for e in errors:
+            print(f"settings: error: {e}", file=out)
+        print(f"settings: {len(errors)} error(s); the agent did not start (docs/deploy.md, \"Settings\")", file=out)
+        sys.exit(EX_CONFIG)
+
+
+# --- the docs' table ---------------------------------------------------------------------------------------------
+
+def markdown_table():
+    """The settings table of docs/deploy.md (tools/env-table.py writes it there)."""
+    rows = ["| Variable | Default | Backend | Meaning |", "|---|---|---|---|"]
+    for s in SPEC:
+        default = "required" if s.required else f"`{s.default}`" if s.default and " " not in s.default else \
+            s.default or "unset"
+        rows.append(f"| `{s.name}` | {default} | {SCOPES[s.scope]} | {s.doc} |")
+    return "\n".join(rows) + "\n"
