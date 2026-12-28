@@ -57,6 +57,12 @@ For a direct connection to an SNMP-capable upstream switch, opt in to 64-bit byt
 
 Dragoman reads the parent's `ifHCInOctets` and `ifHCOutOctets` for that interface and reverses the directions for the Zyxel. This supplies byte counters and rates for the shared uplink only. The other Zyxel ports keep their measured packet counters. Live rendering of the statistics in UniFi and compatibility with the actual parent's SNMP counters need hardware verification.
 
+### Refresh cadence and clients
+
+Uplink octets are sampled when Dragoman builds each UniFi report. Set `ZYXEL_INFORM_INTERVAL=5` to cap the wait after a normal controller keepalive reply once adopted. Leave it unset to follow the controller's usual cadence. This does not change Zyxel HTTPS polling or error retry delays. It increases inform and uplink SNMP traffic, and UniFi still decides how frequently the browser updates.
+
+The Zyxel responses available to this backend do not include a forwarding table mapping client MAC addresses to its individual ports. A parent switch's forwarding table can show which clients are behind the Zyxel uplink, but it does not identify their Zyxel access ports. Dragoman leaves per-port client placement empty until it has a reliable source for that mapping.
+
 ## Verification
 
 The telemetry and VLAN response shapes come from XGS1250-12 firmware `V2.00(ABWE.1)C0`. The HTTPS login-info endpoint responded on the real device without credentials. Authenticated polling, adoption and configured uplink placement were verified on firmware V2.00(ABWE.1)C0 with UniFi Network 11.1.65. On a Zyxel session error, log out any manual switch UI session from the LXC address and let the next retry run. VLAN writes, port settings and configuration persistence are outside this backend's current scope.

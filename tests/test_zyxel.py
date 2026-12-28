@@ -130,6 +130,20 @@ class Zyxel(unittest.TestCase):
         self.assertTrue(report["port_table"][0]["is_uplink"])
         self.assertEqual(report["lldp_table"], peer)
 
+    def test_faster_informs_only_cap_normal_replies_after_adoption(self):
+        import dragoman
+
+        backend = self.backend
+        reply = {"_type": "noop", "interval": 27}
+        self.assertEqual(dragoman.handle(reply, {"adopted": True}, backend), 27)
+        backend.inform_interval = 5
+        self.assertEqual(dragoman.handle(reply, {"adopted": True}, backend), 5)
+        self.assertEqual(dragoman.handle(reply, {"adopted": False}, backend), 27)
+        self.assertEqual(dragoman.handle({"_type": "noop", "interval": 3}, {"adopted": True}, backend), 3)
+        self.assertEqual(dragoman.handle({"_type": "upgrade"}, {"adopted": False}, backend), 10)
+        body = {"port_table": [], "if_table": [{}], "inform_min_interval": 15}
+        self.assertEqual(backend.inform(body)["inform_min_interval"], 5)
+
     def test_inform_copies_sfp_plus_media_and_rates_to_the_uplink_interface(self):
         ports, _, _ = zyxel.decode(*telemetry())
         ports[11].update({"is_uplink": True, "up": True, "speed": 10000, "sfp_found": True,

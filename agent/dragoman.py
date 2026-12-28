@@ -660,7 +660,9 @@ def handle(reply, state, backend):
     """Act on one controller reply; return the seconds to wait before the next inform."""
     kind = reply.get("_type")
     if kind == "noop":
-        return interval(reply.get("interval"))
+        wait = interval(reply.get("interval"))
+        limit = getattr(backend, "inform_interval", None)
+        return min(wait, limit) if type(limit) is int and state.get("adopted") else wait
     if kind != "setparam" and not state["adopted"]:
         # The default key is public, so the answer proves nothing about its sender. The only thing a controller
         # sends on it is the setparam that adopts (docs/protocol.md, "Over inform").

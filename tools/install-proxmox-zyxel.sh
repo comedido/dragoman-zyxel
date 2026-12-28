@@ -216,7 +216,7 @@ configure_dragoman() {
     printf '%s\n' 'DEVICE_BACKEND=zyxel' 'DEVICE_HOSTNAME=zyxel-xgs1250-12' 'DEVICE_MODEL=USXG' \
         'DEVICE_MODEL_DISPLAY=US-16-XG' "DEVICE_MAC=$mac" 'DEVICE_SSH_PORT=2222' \
         "ZYXEL_HOST=$zyxel_host" "INFORM_URL=$inform_url" |
-        guest bash -ec 'umask 077; settings="$1/settings.env"; staged=$(mktemp "$1/.settings.XXXXXX"); cat > "$staged"; if [[ -f "$settings" ]]; then sed -nE "/^ZYXEL_UPLINK(_PEER_(MAC|PORT)|_SNMP_(HOST|IFINDEX|COMMUNITY))?=/p" "$settings" >> "$staged"; fi; mv -fT -- "$staged" "$settings"' _ "$DEPLOY"
+        guest bash -ec 'umask 077; settings="$1/settings.env"; staged=$(mktemp "$1/.settings.XXXXXX"); cat > "$staged"; if [[ -f "$settings" ]]; then sed -nE "/^ZYXEL_(UPLINK(_PEER_(MAC|PORT)|_SNMP_(HOST|IFINDEX|COMMUNITY))?|INFORM_INTERVAL)=/p" "$settings" >> "$staged"; fi; mv -fT -- "$staged" "$settings"' _ "$DEPLOY"
     if [[ -n "$old_url" && "$old_url" != "$inform_url" ]]; then
         msg 'Existing adoption state may retain the prior inform URL. Check the running agent logs after startup.'
     fi

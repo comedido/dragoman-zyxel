@@ -122,6 +122,7 @@ class ZyxelBackend(PolledBackend):
                          os.getenv("ZYXEL_REPIN") == "1", "ZYXEL_REPIN")
         self.port = int(os.getenv("ZYXEL_PORT", "443"))
         self.password = os.environ["ZYXEL_PW"]
+        self.inform_interval = int(os.getenv("ZYXEL_INFORM_INTERVAL") or 0) or None
         self.uplink_peer_mac = os.getenv("ZYXEL_UPLINK_PEER_MAC", "").upper()
         self.uplink_peer_port = os.getenv("ZYXEL_UPLINK_PEER_PORT")
         self.octet_ifindex = os.getenv("ZYXEL_UPLINK_SNMP_IFINDEX")
@@ -259,6 +260,8 @@ class ZyxelBackend(PolledBackend):
         """Report measured Zyxel counters and omit STP data the switch does not expose."""
         body.pop("root_switch", None)
         body.pop("stp_priority", None)
+        if self.inform_interval is not None:
+            body["inform_min_interval"] = self.inform_interval
         ports = body["port_table"]
         if self.octet_client is not None and self.uplink and ports:
             self._read_uplink_octets(ports)

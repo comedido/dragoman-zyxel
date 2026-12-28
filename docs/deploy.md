@@ -225,6 +225,7 @@ the two differ or when the code reads a variable that is not in it.
 | `ZYXEL_UPLINK_SNMP_HOST` | unset | zyxel | Optional management IPv4 address of the switch on the other end of the Zyxel uplink. |
 | `ZYXEL_UPLINK_SNMP_IFINDEX` | unset | zyxel | IF-MIB index of the directly connected parent port. |
 | `ZYXEL_UPLINK_SNMP_COMMUNITY` | unset | zyxel | Read-only SNMPv2c community for the parent switch. The community travels in clear text. |
+| `ZYXEL_INFORM_INTERVAL` | unset | zyxel | Optional maximum wait in seconds after a normal UniFi keepalive reply. |
 | `ZYXEL_REPIN` | `0` | zyxel | Set to 1 for one run after a verified HTTPS certificate replacement. |
 | `TPLINK_HOST` | required | tplink | The switch's management address. |
 | `TPLINK_PORT` | `80` | tplink | The port of its web page (HTTP only). |
