@@ -47,7 +47,7 @@ UniFi's firmware prompt applies to the reported UniFi model. Use the Zyxel manag
 
 ## Traffic statistics
 
-Dragoman sends the Zyxel's RX and TX frame totals and receive CRC errors on each physical port. It also reports the selected uplink's counters in the device interface record. Zyxel's documented statistics are frame counts. Accurate throughput requires byte totals and cannot be calculated from the frame counts alone.
+Dragoman sends the Zyxel's RX and TX frame totals and receive CRC errors on each physical port. It also sends the selected uplink's connector type, counters and available byte rates in the device interface record. Port Manager and the Devices list may display these differently because UniFi builds its own uplink summary. Zyxel's documented statistics are frame counts. Accurate throughput requires byte totals and cannot be calculated from the frame counts alone.
 
 For a direct connection to an SNMP-capable upstream switch, opt in to 64-bit byte counters for the Zyxel uplink:
 

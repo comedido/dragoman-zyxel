@@ -130,6 +130,18 @@ class Zyxel(unittest.TestCase):
         self.assertTrue(report["port_table"][0]["is_uplink"])
         self.assertEqual(report["lldp_table"], peer)
 
+    def test_inform_copies_sfp_plus_media_and_rates_to_the_uplink_interface(self):
+        ports, _, _ = zyxel.decode(*telemetry())
+        ports[11].update({"is_uplink": True, "up": True, "speed": 10000, "sfp_found": True,
+                          "rx_bytes": 1000, "tx_bytes": 600,
+                          "rx_bytes-r": 30.0, "tx_bytes-r": 20.0, "bytes-r": 50.0})
+        report = self.backend.inform({"port_table": ports, "if_table": [{"name": "eth0", "speed": 10000}]})
+        interface = report["if_table"][0]
+        self.assertEqual(interface["name"], "eth0")
+        for key in ("media", "sfp_found", "rx_bytes", "tx_bytes", "rx_bytes-r", "tx_bytes-r", "bytes-r"):
+            self.assertEqual(interface[key], ports[11][key])
+        self.assertEqual(interface["media"], "SFP+")
+
     def test_parent_octets_reverse_directions_and_keep_zyxel_packet_counts(self):
         backend = self.backend
         backend.uplink = 1
@@ -147,7 +159,8 @@ class Zyxel(unittest.TestCase):
         ports[1]["bytes-r"] = 0
         body = {"port_table": ports, "if_table": [{"rx_bytes": 100, "tx_errors": 1}]}
         self.assertEqual(backend.inform(body)["if_table"],
-                         [{"rx_bytes": 4100, "tx_bytes": 9200, "rx_packets": 20, "tx_packets": 30, "rx_errors": 2}])
+                         [{"media": "GE", "rx_bytes": 4100, "tx_bytes": 9200, "rx_packets": 20, "tx_packets": 30,
+                           "rx_errors": 2, "rx_bytes-r": 0.0, "tx_bytes-r": 0.0, "bytes-r": 0.0}])
         self.assertNotIn("bytes-r", ports[1])
 
     def test_missing_parent_octets_does_not_replace_packet_telemetry(self):

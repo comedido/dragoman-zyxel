@@ -265,7 +265,8 @@ class ZyxelBackend(PolledBackend):
             index = self.uplink - 1
             if "rx_bytes" in ports[index]:
                 ports[index] = self.octet_rates.apply([ports[index]])[0]
-        columns = ("rx_packets", "tx_packets", "rx_errors", "rx_bytes", "tx_bytes")
+        columns = ("media", "sfp_found", "rx_packets", "tx_packets", "rx_errors", "rx_bytes", "tx_bytes",
+                   "rx_bytes-r", "tx_bytes-r", "bytes-r")
         management = body["if_table"][0]
         for field in ("rx_bytes", "rx_packets", "rx_errors", "rx_dropped", "rx_multicast",
                       "tx_bytes", "tx_packets", "tx_errors", "tx_dropped"):
