@@ -61,6 +61,8 @@ Dragoman reads the parent's `ifHCInOctets` and `ifHCOutOctets` for that interfac
 
 Uplink octets are sampled when Dragoman builds each UniFi report. Set `ZYXEL_INFORM_INTERVAL=5` to cap the wait after a normal controller keepalive reply once adopted. Leave it unset to follow the controller's usual cadence. This does not change Zyxel HTTPS polling or error retry delays. It increases inform and uplink SNMP traffic, and UniFi still decides how frequently the browser updates.
 
+For a short native Devices-list test, set `ZYXEL_INFORM_INTERVAL=1`. The one-second wait starts after a successful keepalive response. SNMP and controller response times also affect the cadence. If UniFi still clears its device-level rate between reports, return to `5` or remove the setting. The port's measured rates remain available in Port Manager.
+
 The Zyxel responses available to this backend do not include a forwarding table mapping client MAC addresses to its individual ports. A parent switch's forwarding table can show which clients are behind the Zyxel uplink, but it does not identify their Zyxel access ports. Dragoman leaves per-port client placement empty until it has a reliable source for that mapping.
 
 ## Verification

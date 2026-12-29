@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import parse_qs
 
 import tests.util
+import settings
 import zyxel
 
 
@@ -141,8 +142,13 @@ class Zyxel(unittest.TestCase):
         self.assertEqual(dragoman.handle(reply, {"adopted": False}, backend), 27)
         self.assertEqual(dragoman.handle({"_type": "noop", "interval": 3}, {"adopted": True}, backend), 3)
         self.assertEqual(dragoman.handle({"_type": "upgrade"}, {"adopted": False}, backend), 10)
+        with patch.dict(os.environ, {"ZYXEL_INFORM_INTERVAL": "1"}):
+            settings.BY_NAME["ZYXEL_INFORM_INTERVAL"].check("1")
+            fast = zyxel.ZyxelBackend(self.enterContext(tempfile.TemporaryDirectory()))
+        self.assertEqual(dragoman.handle(reply, {"adopted": True}, fast), 1)
+        self.assertEqual(dragoman.handle(reply, {"adopted": False}, fast), 27)
         body = {"port_table": [], "if_table": [{}], "inform_min_interval": 15}
-        self.assertEqual(backend.inform(body)["inform_min_interval"], 5)
+        self.assertEqual(fast.inform(body)["inform_min_interval"], 1)
 
     def test_inform_copies_sfp_plus_media_and_rates_to_the_uplink_interface(self):
         ports, _, _ = zyxel.decode(*telemetry())

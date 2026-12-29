@@ -367,7 +367,7 @@ SPEC = [
     Setting("ZYXEL_UPLINK_SNMP_HOST", None, "zyxel", ipv4, "Optional management IPv4 address of the switch on the other end of the Zyxel uplink."),
     Setting("ZYXEL_UPLINK_SNMP_IFINDEX", None, "zyxel", integer(1, 2147483647), "IF-MIB index of the directly connected parent port."),
     Setting("ZYXEL_UPLINK_SNMP_COMMUNITY", None, "zyxel", None, "Read-only SNMPv2c community for the parent switch. The community travels in clear text.", secret=True),
-    Setting("ZYXEL_INFORM_INTERVAL", None, "zyxel", integer(5, 60), "Optional maximum wait in seconds after a normal UniFi keepalive reply."),
+    Setting("ZYXEL_INFORM_INTERVAL", None, "zyxel", integer(1, 60), "Optional maximum wait in seconds after a normal UniFi keepalive reply."),
     Setting("ZYXEL_REPIN", "0", "zyxel", flag, "Set to 1 for one run after a verified HTTPS certificate replacement."),
     Setting("TPLINK_HOST", None, "tplink", host, "The switch's management address.", required=True),
     Setting("TPLINK_PORT", "80", "tplink", integer(1, 65535), "The port of its web page (HTTP only)."),
